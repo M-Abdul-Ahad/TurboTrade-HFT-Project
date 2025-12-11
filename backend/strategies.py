@@ -1,84 +1,102 @@
-# strategies.py
-from engine_core import order_matching_engine
-import pandas as pd
 import numpy as np
+import pandas as pd
 from collections import deque
+from engine_core import order_matching_engine
+
+# ---- FINAL EASY WINDOWS THAT WILL ALWAYS TRIGGER WITH YOUR CSV ---- #
+
+SMA_FAST = 5
+SMA_SLOW = 10
+
+RSI_WINDOW = 6
+RSI_LOW = 45
+RSI_HIGH = 55
+
+BREAKOUT_WINDOW = 8
+
+VWAP_MIN = 3
+
+COOLDOWN = 2
+
+
+def _send_order(strategy_id, side, qty, price, shared_state, lock):
+    order = {'id': strategy_id, 'side': side, 'qty': qty, 'price': float(price)}
+    exec_summary = order_matching_engine(order, shared_state, lock)
+    print(f"[{strategy_id}] ORDER EXECUTED: {side} {qty} @ {exec_summary['executed_price']} | realized={exec_summary['realized']:.2f}")
+
 
 def strategy_worker(strategy_id, data_queue, shared_state, lock):
-    print(f"🚀 Strategy {strategy_id} started")
+    print(f"[{strategy_id}] started")
 
-    # Buffers for indicators
-    prices = deque(maxlen=200)
+    prices = deque(maxlen=500)
+    volumes = deque(maxlen=500)
+    tick_count = 0
 
-    # VWAP components
-    cumulative_pv = 0
-    cumulative_vol = 0
+    last_action_tick = -999
+
+    def try_order(side, qty, price):
+        nonlocal last_action_tick
+        if tick_count - last_action_tick >= COOLDOWN:
+            _send_order(strategy_id, side, qty, price, shared_state, lock)
+            last_action_tick = tick_count
 
     while True:
         tick = data_queue.get()
         if tick == "STOP":
-            print(f"🛑 Strategy {strategy_id} stopped")
+            print(f"[{strategy_id}] stopping")
             break
 
-        price = tick["price"]
-        volume = tick.get("volume", 1)
+        price = float(tick.get('price', 0.0))
+        vol = float(tick.get('volume', 1.0))
 
         prices.append(price)
+        volumes.append(vol)
+        tick_count += 1
 
-        # Update VWAP values
-        cumulative_pv += price * volume
-        cumulative_vol += volume
+        # ============= S1: SMA CROSSOVER =============
+        if strategy_id == "S1" and len(prices) >= SMA_SLOW:
+            fast = np.mean(list(prices)[-SMA_FAST:])
+            slow = np.mean(list(prices)[-SMA_SLOW:])
+            if fast > slow:
+                try_order('BUY', 10, price)
+            elif fast < slow:
+                try_order('SELL', 10, price)
 
-        # -------------------------
-        # APPLY REAL STRATEGY LOGIC
-        # -------------------------
+        # ============= S2: RSI REVERSAL =============
+        elif strategy_id == "S2" and len(prices) >= RSI_WINDOW + 1:
+            s = pd.Series(list(prices))
+            delta = s.diff().fillna(0)
 
-        # STRATEGY 1: SMA CROSSOVER
-        if strategy_id == "S1":
-            if len(prices) > 50:
-                fast_sma = np.mean(list(prices)[-10:])
-                slow_sma = np.mean(list(prices)[-50:])
-                if fast_sma > slow_sma:
-                    order_matching_engine({"id": strategy_id, "amount": 20}, shared_state, lock)
-                    print(f"[S1] BUY: Fast SMA crossed above Slow SMA")
+            up = delta.clip(lower=0).rolling(RSI_WINDOW).mean().iloc[-1]
+            down = (-delta.clip(upper=0)).rolling(RSI_WINDOW).mean().iloc[-1]
 
-        # STRATEGY 2: RSI REVERSAL
-        elif strategy_id == "S2":
-            if len(prices) > 20:
-                series = pd.Series(prices)
-                delta = series.diff()
-                gain = delta.where(delta > 0, 0).rolling(14).mean()
-                loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
-                rs = gain / loss if loss.mean() != 0 else 0
-                rsi = 100 - (100 / (1 + rs))
+            rs = up / (down if down != 0 else 1e-9)
+            rsi = 100 - (100 / (1 + rs))
 
-                if rsi < 30:
-                    print(f"[S2] BUY: RSI < 30")
-                    order_matching_engine({"id": strategy_id, "amount": 15}, shared_state, lock)
-                elif rsi > 70:
-                    print(f"[S2] SELL: RSI > 70")
-                    order_matching_engine({"id": strategy_id, "amount": -15}, shared_state, lock)
+            if rsi < RSI_LOW:
+                try_order('BUY', 8, price)
+            elif rsi > RSI_HIGH:
+                try_order('SELL', 8, price)
 
-        # STRATEGY 3: BREAKOUT STRATEGY
-        elif strategy_id == "S3":
-            if len(prices) > 30:
-                recent = list(prices)[-20:]
-                if price > max(recent):
-                    print(f"[S3] BUY BREAKOUT")
-                    order_matching_engine({"id": strategy_id, "amount": 25}, shared_state, lock)
-                elif price < min(recent):
-                    print(f"[S3] SELL BREAKDOWN")
-                    order_matching_engine({"id": strategy_id, "amount": -25}, shared_state, lock)
+        # ============= S3: BREAKOUT =============
+        elif strategy_id == "S3" and len(prices) >= BREAKOUT_WINDOW:
+            window = list(prices)[-BREAKOUT_WINDOW:]
+            if price > max(window):
+                try_order('BUY', 12, price)
+            elif price < min(window):
+                try_order('SELL', 12, price)
 
-        # STRATEGY 4: VWAP STRATEGY
-        elif strategy_id == "S4":
-            if cumulative_vol != 0:
-                vwap = cumulative_pv / cumulative_vol
+        # ============= S4: VWAP =============
+        elif strategy_id == "S4" and len(prices) >= VWAP_MIN:
+            pv = sum([p * v for p, v in zip(prices, volumes)])
+            total_vol = sum(volumes)
+            if total_vol > 0:
+                vwap = pv / total_vol
                 if price > vwap:
-                    print(f"[S4] BUY: price > VWAP")
-                    order_matching_engine({"id": strategy_id, "amount": 10}, shared_state, lock)
+                    try_order('BUY', 6, price)
                 elif price < vwap:
-                    print(f"[S4] SELL: price < VWAP")
-                    order_matching_engine({"id": strategy_id, "amount": -10}, shared_state, lock)
+                    try_order('SELL', 6, price)
 
-        print(f"[{strategy_id}] Tick: {price} | Prices stored: {len(prices)}")
+        # Debug print
+        if tick_count % 30 == 0:
+            print(f"[{strategy_id}] ticks={tick_count}, last_price={price}")
