@@ -12,10 +12,12 @@ def start(mode='test', csv='data/historical_data.csv', interval=0.2):
 
     # --- START 4 STRATEGY PROCESSES ---
     workers = []
-    for sid in ["S1", "S2", "S3", "S4"]:
+    # example snippet inside main.start()
+    for sid in ["S1","S2","S3","S4","S5","S6","S7","S8","S9","S10"]:
         p = multiprocessing.Process(target=strategy_worker, args=(sid, data_queue, shared_state, lock))
         p.start()
         workers.append(p)
+
 
     # --- START PRODUCER PROCESS ---
     prod = multiprocessing.Process(target=run_producer_queue, args=(data_queue, mode, csv, 'BTC-USD', interval))
